@@ -162,6 +162,13 @@ public:
 
   expr assertions() const;
 
+private:
+  // Asks an external cvc5 for the current assertions. The result is an
+  // error if cvc5 has no answer.
+  Result checkWithCvc5() const;
+
+public:
+
   Result check(const char *query_name, bool dont_skip = false) const;
 
   friend class SolverPush;

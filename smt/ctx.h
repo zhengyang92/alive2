@@ -18,6 +18,9 @@ public:
 
   void init();
   void destroy();
+  // Whether a Z3 error ends the process, as it normally does, or is left
+  // for the caller to look at.
+  void setErrorsFatal(bool fatal);
 };
 
 extern context ctx;

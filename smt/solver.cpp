@@ -3,10 +3,13 @@
 
 #include "smt/solver.h"
 #include "smt/ctx.h"
+#include "smt/smt.h"
 #include "util/compiler.h"
 #include "util/config.h"
 #include "util/file.h"
 #include <cassert>
+#include <cstdio>
+#include <unistd.h>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -521,6 +524,20 @@ Result Solver::check(const char *query_name, bool dont_skip) const {
 
   tactic->check();
 
+  // cvc5, if there is one, is asked first or when Z3 gives up
+  auto ask_cvc5 = [&](bool now) {
+    Result r;
+    if (now && !get_cvc5_path().empty())
+      r = checkWithCvc5();
+    if (r.isSat())
+      ++num_sats;
+    else if (r.isUnsat())
+      ++num_unsats;
+    return r;
+  };
+  if (auto r = ask_cvc5(cvc5_goes_first()); !r.isError())
+    return r;
+
   switch (Z3_solver_check(ctx(), s)) {
   case Z3_L_FALSE:
     ++num_unsats;
@@ -529,6 +546,8 @@ Result Solver::check(const char *query_name, bool dont_skip) const {
     ++num_sats;
     return Z3_solver_get_model(ctx(), s);
   case Z3_L_UNDEF: {
+    if (auto r = ask_cvc5(!cvc5_goes_first()); !r.isError())
+      return r;
     string_view reason = Z3_solver_get_reason_unknown(ctx(), s);
     if (reason == "timeout") {
       ++num_timeout;
@@ -540,6 +559,133 @@ Result Solver::check(const char *query_name, bool dont_skip) const {
   default:
     UNREACHABLE();
   }
+}
+
+// Where the term that starts at `pos` ends: a symbol, possibly quoted with
+// bars, or a list in parentheses.
+static size_t endOfTerm(string_view text, size_t pos) {
+  if (pos >= text.size())
+    return string_view::npos;
+  if (text[pos] == '|')
+    return min(text.find('|', pos + 1), text.size() - 1) + 1;
+  if (text[pos] != '(')
+    return min(text.find_first_of(" \t\r\n()", pos), text.size());
+  for (++pos; pos < text.size() && text[pos] != ')';) {
+    pos = text.find_first_not_of(" \t\r\n", pos);
+    if (pos == string_view::npos)
+      return pos;
+    if (text[pos] != ')')
+      pos = endOfTerm(text, pos);
+  }
+  return pos < text.size() ? pos + 1 : string_view::npos;
+}
+
+// The values that cvc5 printed for (get-value (v1 v2 ...)): a list of
+// (name value) pairs.
+static vector<string> parseValues(string_view text) {
+  vector<string> values;
+  auto next = [&](size_t pos) {
+    return pos == string_view::npos ? pos
+                                    : text.find_first_not_of(" \t\r\n", pos);
+  };
+  size_t pos = text.find('(');
+  for (pos = next(pos + 1); pos < text.size() && text[pos] == '(';) {
+    size_t value = next(endOfTerm(text, next(pos + 1)));
+    size_t end = value < text.size() ? endOfTerm(text, value)
+                                     : string_view::npos;
+    if (end == string_view::npos)
+      return {};
+    values.emplace_back(text.substr(value, end - value));
+    pos = next(endOfTerm(text, pos));
+  }
+  return values;
+}
+
+Result Solver::checkWithCvc5() const {
+  expr fml = assertions();
+  string query = Z3_benchmark_to_smtlib_string(ctx(), "", nullptr, nullptr,
+                                               nullptr, 0, nullptr, fml());
+  // fp.to_ieee_bv is Z3's own; arrays and lambdas stand for memory, where
+  // the two solvers' models would have to be translated as well
+  for (const char *z3_only : { "fp.to_ieee_bv", "(Array ", "(lambda " })
+    if (query.find(z3_only) != string::npos)
+      return {};
+
+  // ask for the values of the variables, in an order to read them back in
+  vector<expr> vars;
+  query += "(get-value (";
+  for (auto &var : fml.vars()) {
+    auto kind = Z3_get_sort_kind(ctx(), Z3_get_sort(ctx(), var()));
+    if (kind != Z3_BOOL_SORT && kind != Z3_BV_SORT &&
+        kind != Z3_FLOATING_POINT_SORT)
+      continue;
+    query += ' ';
+    query += Z3_ast_to_string(ctx(), var());
+    vars.emplace_back(var);
+  }
+  query += "))\n";
+
+  char file[] = "/tmp/alive2-cvc5-XXXXXX";
+  int fd = mkstemp(file);
+  if (fd < 0)
+    return {};
+  bool written = write(fd, query.data(), query.size()) ==
+                   (ssize_t)query.size();
+  close(fd);
+
+  string answer;
+  string cmd = '"' + get_cvc5_path() + "\" --lang=smt2 --produce-models"
+               " --fp-exp --tlimit=" + get_query_timeout() + ' ' + file +
+               " 2>/dev/null";
+  if (FILE *pipe = written ? popen(cmd.c_str(), "r") : nullptr) {
+    char buf[4096];
+    for (size_t n; (n = fread(buf, 1, sizeof(buf), pipe)) > 0;)
+      answer.append(buf, n);
+    pclose(pipe);
+  }
+  unlink(file);
+
+  if (answer.starts_with("unsat"))
+    return Result::UNSAT;
+  if (!answer.starts_with("sat"))
+    return {};
+
+  // Let Z3 read the values: declare a constant of each variable's sort and
+  // equate it with what cvc5 printed.
+  auto values = parseValues(string_view(answer).substr(3));
+  if (values.size() != vars.size())
+    return {};
+  string text;
+  for (unsigned i = 0; i < vars.size(); ++i) {
+    string name = "v!" + to_string(i);
+    text += "(declare-const " + name + ' ' +
+            Z3_sort_to_string(ctx(), Z3_get_sort(ctx(), vars[i]())) + ")\n"
+            "(assert (= " + name + ' ' + values[i] + "))\n";
+  }
+  ctx.setErrorsFatal(false);
+  Z3_ast_vector equalities =
+    Z3_parse_smtlib2_string(ctx(), text.c_str(), 0, nullptr, nullptr, 0,
+                            nullptr, nullptr);
+  bool parsed = Z3_get_error_code(ctx()) == Z3_OK && equalities &&
+                Z3_ast_vector_size(ctx(), equalities) == vars.size();
+  ctx.setErrorsFatal(true);
+  if (!parsed)
+    return {};
+  Z3_ast_vector_inc_ref(ctx(), equalities);
+
+  Z3_model model = Z3_mk_model(ctx());
+  Z3_model_inc_ref(ctx(), model);
+  for (unsigned i = 0; i < vars.size(); ++i) {
+    Z3_app equality = Z3_to_app(ctx(), Z3_ast_vector_get(ctx(), equalities, i));
+    Z3_ast value = Z3_simplify(ctx(), Z3_get_app_arg(ctx(), equality, 1));
+    Z3_add_const_interp(ctx(), model,
+                        Z3_get_app_decl(ctx(), Z3_to_app(ctx(), vars[i]())),
+                        value);
+  }
+  Result result(model);
+  Z3_model_dec_ref(ctx(), model);
+  Z3_ast_vector_dec_ref(ctx(), equalities);
+  return result;
 }
 
 Result check_expr(const expr &e, const char *query_name, bool dont_skip) {

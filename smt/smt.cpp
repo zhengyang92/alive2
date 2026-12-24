@@ -59,6 +59,22 @@ const char *get_random_seed() {
   return rand_seed.c_str();
 }
 
+static string cvc5_path;
+static bool cvc5_first = false;
+
+void set_cvc5(string path, bool always) {
+  cvc5_path = std::move(path);
+  cvc5_first = always;
+}
+
+const string& get_cvc5_path() {
+  return cvc5_path;
+}
+
+bool cvc5_goes_first() {
+  return cvc5_first;
+}
+
 
 static uint64_t z3_memory_limit = 1ull << 30; // 1 GB
 
