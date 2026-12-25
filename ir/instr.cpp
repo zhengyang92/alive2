@@ -1028,6 +1028,9 @@ bool UnaryOp::propagatesPoison() const {
   case Ctpop:
   case FFS:
   case OrcB:
+  case Brev8:
+  case Zip:
+  case Unzip:
     return true;
   case IsConstant: return false;
   }
@@ -1055,6 +1058,9 @@ void UnaryOp::print(ostream &os) const {
   case IsConstant:  str = "is.constant "; break;
   case FFS:         str = "ffs "; break;
   case OrcB:        str = "orc.b "; break;
+  case Brev8:       str = "brev8 "; break;
+  case Zip:         str = "zip "; break;
+  case Unzip:       str = "unzip "; break;
   }
 
   os << getName() << " = " << str << *val;
@@ -1109,6 +1115,42 @@ StateValue UnaryOp::toSMT(State &s) const {
       return { std::move(res), expr(np) };
     };
     break;
+  case Brev8:
+    // the bits of each byte are reversed; the bytes stay where they are
+    fn = [](auto &v, auto np) -> StateValue {
+      expr res;
+      for (unsigned i = 0, bw = v.bits(); i < bw; i += 8) {
+        auto byte = v.extract(i + 7, i).bitreverse();
+        res = i ? byte.concat(res) : std::move(byte);
+      }
+      return { std::move(res), expr(np) };
+    };
+    break;
+  case Zip:
+    // bit i of the lower half goes to bit 2i, bit i of the upper half to
+    // bit 2i+1
+    fn = [](auto &v, auto np) -> StateValue {
+      expr res;
+      for (unsigned i = 0, half = v.bits() / 2; i < half; ++i) {
+        auto pair = v.extract(i + half, i + half).concat(v.extract(i, i));
+        res = i ? pair.concat(res) : std::move(pair);
+      }
+      return { std::move(res), expr(np) };
+    };
+    break;
+  case Unzip:
+    // the inverse of zip: the even bits are gathered in the lower half and
+    // the odd bits in the upper half
+    fn = [](auto &v, auto np) -> StateValue {
+      expr even, odd;
+      for (unsigned i = 0, bw = v.bits(); i < bw; i += 2) {
+        auto e = v.extract(i, i), o = v.extract(i + 1, i + 1);
+        even = i ? e.concat(even) : std::move(e);
+        odd  = i ? o.concat(odd) : std::move(o);
+      }
+      return { odd.concat(even), expr(np) };
+    };
+    break;
   }
 
   auto &v = s[*val];
@@ -1142,12 +1184,18 @@ expr UnaryOp::getTypeConstraints(const Function &f) const {
   case FFS:
     instrconstr &= getType().enforceIntOrVectorType();
     break;
-  case OrcB: {
+  case OrcB:
+  case Brev8: {
     auto sz = getType().sizeVar();
     instrconstr &= getType().enforceIntType() &&
                    sz.urem(expr::mkUInt(8, sz)) == 0;
     break;
   }
+  case Zip:
+  case Unzip:
+    // RV32 only
+    instrconstr &= getType().enforceIntType(32);
+    break;
   case IsConstant:
     instrconstr = getType().enforceIntType(1);
     break;

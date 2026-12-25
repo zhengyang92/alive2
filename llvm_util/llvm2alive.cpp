@@ -894,7 +894,10 @@ public:
     case llvm::Intrinsic::expect:
     case llvm::Intrinsic::expect_with_probability:
     case llvm::Intrinsic::is_constant:
-    case llvm::Intrinsic::riscv_orc_b: {
+    case llvm::Intrinsic::riscv_orc_b:
+    case llvm::Intrinsic::riscv_brev8:
+    case llvm::Intrinsic::riscv_zip:
+    case llvm::Intrinsic::riscv_unzip: {
       PARSE_UNOP();
       addNoundefAssumes(i, {val});
       UnaryOp::Op op;
@@ -908,6 +911,9 @@ public:
         op = UnaryOp::Copy; break;
       case llvm::Intrinsic::is_constant: op = UnaryOp::IsConstant; break;
       case llvm::Intrinsic::riscv_orc_b: op = UnaryOp::OrcB; break;
+      case llvm::Intrinsic::riscv_brev8: op = UnaryOp::Brev8; break;
+      case llvm::Intrinsic::riscv_zip:   op = UnaryOp::Zip; break;
+      case llvm::Intrinsic::riscv_unzip: op = UnaryOp::Unzip; break;
       default: UNREACHABLE();
       }
       ret = make_unique<UnaryOp>(*ty, value_name(i), *val, op);

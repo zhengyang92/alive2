@@ -105,7 +105,7 @@ public:
 class UnaryOp final : public Instr {
 public:
   enum Op {
-    Copy, BitReverse, BSwap, Ctpop, IsConstant, FFS, OrcB
+    Copy, BitReverse, BSwap, Ctpop, IsConstant, FFS, OrcB, Brev8, Zip, Unzip
   };
 
 private:
